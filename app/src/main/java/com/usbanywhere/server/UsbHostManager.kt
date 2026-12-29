@@ -162,6 +162,11 @@ class UsbHostManager private constructor(private val context: Context) {
     private val claimedInterfaces = ConcurrentHashMap<String, MutableList<UsbInterface>>()
     private val sharedStates = ConcurrentHashMap<String, Boolean>()
     private val temporarilyUnbound = ConcurrentHashMap.newKeySet<String>()
+    private val pendingPermissions = mutableMapOf<String, Long>()
+    private val requested = mutableSetOf<String>()
+    // A serial may be unavailable until permission is granted.
+    private val denials = context.getSharedPreferences("usb_permission_denials", Context.MODE_PRIVATE)
+    private fun model(device: UsbDevice) = SharedDeviceHistory.modelPrefix(device.vendorId, device.productId)
     private val descriptorCache = ConcurrentHashMap<String, DescriptorInfo>()
     private val deviceHistory = SharedDeviceHistory(context)
     /** busId -> (interface number -> current alternate setting) */
@@ -189,7 +194,7 @@ class UsbHostManager private constructor(private val context: Context) {
     }
 
     private val usbReceiver = object : BroadcastReceiver() {
-        override fun onReceive(context: Context, intent: Intent) {
+        override fun onReceive(context: Context, intent: Intent) = synchronized(this@UsbHostManager) {
             when (intent.action) {
                 ACTION_USB_PERMISSION -> {
                     val device: UsbDevice? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -202,9 +207,17 @@ class UsbHostManager private constructor(private val context: Context) {
                     Log.i(TAG, "USB Permission result for ${device?.deviceName}: granted=$granted")
                     if (device != null && !isHub(device)) {
                         val busId = busIdFor(device.deviceName, device.deviceId)
-                        if (granted) {
+                        val current = findNativeDevice(busId) ?: return@synchronized
+                        if (pendingPermissions[busId] != intent.getLongExtra("request_id", -1L) ||
+                            current.deviceId != device.deviceId || model(current) != model(device)
+                        ) return@synchronized
+                        pendingPermissions.remove(busId)
+                        if (granted && usbManager.hasPermission(current)) {
+                            denials.edit().remove(model(current)).apply()
                             setDeviceError(busId, null)
-                            if (sharedStates.getOrDefault(busId, true)) {
+                            if (sharedStates[busId] != false &&
+                                deviceHistory.lookupAutoShare(current.vendorId, current.productId, safeSerial(current)) != false
+                            ) {
                                 deviceHistory.remember(
                                     device.vendorId,
                                     device.productId,
@@ -214,6 +227,7 @@ class UsbHostManager private constructor(private val context: Context) {
                                 )
                             }
                         } else {
+                            if (!granted) denials.edit().putBoolean(model(current), true).apply()
                             val vidPid = "%04X:%04X".format(device.vendorId, device.productId)
                             val isUvc = device.deviceClass == UsbConstants.USB_CLASS_VIDEO ||
                                 (0 until device.interfaceCount).any { device.getInterface(it).interfaceClass == UsbConstants.USB_CLASS_VIDEO }
@@ -229,26 +243,7 @@ class UsbHostManager private constructor(private val context: Context) {
                     }
                     refreshDevices()
                 }
-                UsbManager.ACTION_USB_DEVICE_ATTACHED -> {
-                    val device: UsbDevice? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                        intent.getParcelableExtra(UsbManager.EXTRA_DEVICE, UsbDevice::class.java)
-                    } else {
-                        @Suppress("DEPRECATION")
-                        intent.getParcelableExtra(UsbManager.EXTRA_DEVICE)
-                    }
-                    Log.i(TAG, "USB device attach event received: ${device?.deviceName}")
-                    refreshDevices()
-                    if (device != null && !isHub(device)) {
-                        val remembered = deviceHistory.lookupAutoShare(device.vendorId, device.productId, safeSerial(device))
-                        if (remembered == true && !usbManager.hasPermission(device) &&
-                            (AppPreferences.isAutostartOnUsb(this@UsbHostManager.context) || UsbIpServerService.serverStats.value.isRunning)
-                        ) {
-                            val busId = busIdFor(device.deviceName, device.deviceId)
-                            Log.i(TAG, "Auto-requesting USB permission for remembered device $busId")
-                            requestPermission(busId)
-                        }
-                    }
-                }
+                UsbManager.ACTION_USB_DEVICE_ATTACHED -> refreshDevices()
                 UsbManager.ACTION_USB_DEVICE_DETACHED -> {
                     Log.i(TAG, "USB device detach event received")
                     refreshDevices()
@@ -300,13 +295,17 @@ class UsbHostManager private constructor(private val context: Context) {
             val (busNum, devNum) = parseBusDev(usbDev.deviceName, usbDev.deviceId)
             val busId = "$busNum-$devNum"
             present.add(busId)
-            if (!sharedStates.containsKey(busId)) {
-                deviceHistory.lookupAutoShare(usbDev.vendorId, usbDev.productId, safeSerial(usbDev))?.let {
-                    sharedStates[busId] = it
-                }
-            }
-
+            val remembered = deviceHistory.lookupAutoShare(usbDev.vendorId, usbDev.productId, safeSerial(usbDev))
+            if (remembered != null) sharedStates.putIfAbsent(busId, remembered)
             val autoShare = sharedStates.getOrDefault(busId, true)
+            val shared = autoShare && busId !in temporarilyUnbound
+            val permitted = usbManager.hasPermission(usbDev)
+            if (shared && remembered == true && !permitted &&
+                (UsbIpServerService.serverStats.value.isRunning || AppPreferences.isAutostartOnUsb(context)) &&
+                !denials.getBoolean(model(usbDev), false) && busId !in requested
+            ) {
+                requestPermission(busId)
+            }
 
             // Only alternate setting 0 counts as an interface (Android lists every alt setting)
             val interfaces = mutableListOf<UsbInterfaceInfo>()
@@ -348,12 +347,14 @@ class UsbHostManager private constructor(private val context: Context) {
                     productName = prodName,
                     manufacturerName = mfgName,
                     autoShare = autoShare,
-                    isShared = autoShare && busId !in temporarilyUnbound,
-                    hasPermission = usbManager.hasPermission(usbDev),
+                    isShared = shared,
+                    hasPermission = permitted,
                     isAttached = activeConnections.containsKey(busId)
                 )
             )
         }
+        pendingPermissions.keys.retainAll(present)
+        requested.retainAll(present)
         temporarilyUnbound.retainAll(present)
         sharedStates.keys.retainAll(present)
         descriptorCache.keys.retainAll(present)
@@ -418,6 +419,7 @@ class UsbHostManager private constructor(private val context: Context) {
     /**
      * Request runtime permission for device if needed.
      */
+    @Synchronized
     fun requestPermission(busId: String) {
         val rawDev = findNativeDevice(busId) ?: run {
             setDeviceError(busId, "USB device no longer present during permission request")
@@ -429,21 +431,27 @@ class UsbHostManager private constructor(private val context: Context) {
             "requestPermission(busId=$busId, vid=0x${rawDev.vendorId.toString(16)}, pid=0x${rawDev.productId.toString(16)}, hasPermission=$granted, requiresVideoPerm=${requiresCameraPermission(busId)})"
         )
         if (!granted) {
+            if (busId in pendingPermissions) return
+            requested.add(busId)
+            val ticket = System.nanoTime()
+            pendingPermissions[busId] = ticket
             try {
-                val flags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                    PendingIntent.FLAG_MUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
-                } else {
-                    PendingIntent.FLAG_UPDATE_CURRENT
+                val flags = PendingIntent.FLAG_ONE_SHOT or PendingIntent.FLAG_CANCEL_CURRENT or
+                    (if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) PendingIntent.FLAG_MUTABLE else 0)
+                val intent = Intent(ACTION_USB_PERMISSION).apply {
+                    setPackage(context.packageName)
+                    putExtra("request_id", ticket)
                 }
-                val intent = Intent(ACTION_USB_PERMISSION).setPackage(context.packageName)
                 val pendingIntent = PendingIntent.getBroadcast(context, rawDev.deviceId, intent, flags)
                 usbManager.requestPermission(rawDev, pendingIntent)
             } catch (t: Throwable) {
+                pendingPermissions.remove(busId)
                 val msg = "${t.javaClass.simpleName}: ${t.message ?: "requestPermission failed"}"
                 Log.e(TAG, "requestPermission failed for $busId: $msg", t)
                 setDeviceError(busId, msg)
             }
         } else {
+            denials.edit().remove(model(rawDev)).apply()
             setDeviceError(busId, null)
         }
     }

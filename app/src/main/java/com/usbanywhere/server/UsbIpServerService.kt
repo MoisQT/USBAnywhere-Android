@@ -350,6 +350,7 @@ class UsbIpServerService : Service() {
                         activeClientsCount = 0
                     )
                     Log.i(TAG, "USBAnywhere Secure mTLS Server started on $localIp:${server.localPort} (pin=${PinFormatter.shortPreview(identity.pinSha256)}...)")
+                    hostManager?.refreshDevices()
                     startStatsMonitor(localIp)
                 } catch (e: Exception) {
                     Log.e(TAG, "Secure mTLS server error: ${e.message}")
@@ -383,6 +384,7 @@ class UsbIpServerService : Service() {
                 registerNsdService(port)
                 startUdpResponder()
                 startTcpControlResponder()
+                hostManager?.refreshDevices()
                 startStatsMonitor(localIp)
 
                 while (isActive && !socket.isClosed) {
